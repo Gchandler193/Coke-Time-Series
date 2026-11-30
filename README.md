@@ -1,5 +1,6 @@
 # Coke-Time-Series
 Preforming a time series analysis of historical Coca-Cola stock prices and predicting the future prices.
+Written in R.
 
 Grabbed the stock prices from Kaggle and decided to use the closing prices of each day.
 Sorted and cleaned the data and started to fit the data and find all the outliers.
