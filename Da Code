@@ -1,0 +1,480 @@
+library(forecast)
+library(TSA)
+library(tfarima)
+library(lpSolve)
+library(MTS)
+library(tseries)
+library(xts)
+library(rugarch)
+library(tsoutliers)
+setwd("C:\\*Directory Goes Here*")
+coke <- read.csv("KO_CocaCola_Stock_Prices_1980_2026.csv")
+coke <- coke[order(coke$Date), ]
+coke_ts <- ts(coke$Close, frequency = 252, start = c(1980, 1))
+coke$Date <- as.Date(coke$Date)
+coke$Close <- as.numeric(coke$Close)
+
+plot(coke_ts )
+
+coke_xts <- xts(coke$Close, order.by = coke$Date)
+
+plot(coke_xts, main = "Coca-Cola Stock Price (xts)")
+# XTS is much better....
+plot(log(coke_xts))
+coke_returns <- diff(log(coke_xts))
+plot(coke_returns, main = "Log Returns of KO")
+
+adf.test(log(coke_xts))
+# Non-stationary
+coke_dlog <- diff(log(coke$Close))
+# Since non-stationary do the diff
+acf(coke_dlog, main = "ACF of Differenced Series")
+pacf(coke_dlog, main = "PACF of Differenced Series")
+
+coke_dlog2 <- diff(log(coke_xts))
+coke_dlog2 <- na.omit(coke_dlog2)
+plot(coke_dlog2)
+
+acf(coke_dlog2)
+pacf(coke_dlog2)
+
+
+Box.test(coke_dlog2, type = "Ljung-Box")
+# no strong linear autocorrelation
+acf(coke_dlog2^2)
+
+archTest(as.numeric(coke_dlog2))
+####################################################
+#
+# Outlier Hunting....
+#
+####################################################
+
+# 1987 October 19 - Black Monday
+
+# Garch time
+spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+  mean.model = list(armaOrder = c(0,0))
+)
+
+fit <- ugarchfit(spec, data = coke_dlog2)
+show(fit)
+
+# Standardize the results
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+
+
+spec <- ugarchspec(
+  variance.model = list(model = "gjrGARCH", garchOrder = c(1,1)),
+  mean.model = list(armaOrder = c(0,0)),
+  distribution.model = "std"
+)
+
+
+spec <- ugarchspec(
+  variance.model = list(model = "eGARCH", garchOrder = c(2,2)),
+  mean.model = list(armaOrder = c(0,0)),
+  distribution.model = "std"
+)
+
+spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(2,2)),
+  mean.model = list(armaOrder = c(0,0))
+)
+
+fit <- ugarchfit(spec, data = coke_dlog2)
+show(fit)
+###########################################
+#
+# THE WINNER.... I TRIED EVERYTHING ELSE....
+#
+###########################################
+
+
+
+# Standardize the results
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+
+plot(z^2, type = "l",
+     main = "Squared Standardized Residuals",
+     ylab = "z^2")
+
+library(zoo)
+
+roll_vol <- rollapply(z^2, width = 50, FUN = mean, fill = NA)
+
+plot(roll_vol, type = "l",
+     main = "Rolling Volatility of Standardized Residuals")
+
+
+library(MSwM)
+
+model <- lm(coke_dlog2 ~ 1)
+
+msm <- msmFit(model,
+              k = 2,           # number of regimes
+              p = 0,           # no AR structure here
+              sw = c(TRUE, TRUE))
+prob <- msm@Fit@smoProb
+plot(prob[,2], type="l")
+
+
+
+
+plot(z^2, type = "l", main = "Squared Standardized Residuals",
+     ylab = "z^2", xlab = "Time")
+plot(z^2, type = "l")
+abline(h = 9, col = "red")  # corresponds to |z| > 3
+
+roll_vol <- zoo::rollapply(z^2, width = 50, FUN = mean, fill = NA)
+
+plot(roll_vol, type = "l",
+     main = "Rolling Volatility of Standardized Residuals")
+
+
+
+x <- coredata(coke_dlog2)
+x_lag <- lag(x, -1)
+x_lag <- c(NA, head(x, -1))
+dat <- na.omit(data.frame(
+  y = x,
+  x1 = x_lag
+))
+model <- lm(y ~ x1, data = dat)
+msm <- msmFit(model,
+              k = 2,
+              p = 0,
+              sw = c(TRUE, TRUE, TRUE))
+prob <- msm@Fit@smoProb
+plot(prob[,2], type="l")
+
+# MSM is not good for this. So trying something else
+
+crisis <- rep(0, length(coke_dlog2))
+crisis[bad_z] <- 1
+
+coke_with_crisis <- merge(coke_dlog2, crisis)
+
+spec_base <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(2,2)),
+  mean.model = list(armaOrder = c(0,0)),
+  distribution.model = "std"
+)
+
+fit_base <- ugarchfit(spec_base, data = coke_dlog2)
+
+z <- residuals(fit, standardize = TRUE)
+shock <- as.numeric(abs(z) > 3)
+
+shock_xts <- xts(shock, order.by = index(coke_dlog2))
+
+spec_shock <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(2,2),
+    external.regressors = as.matrix(shock_xts)
+  ),
+  mean.model = list(armaOrder = c(0,0)),
+  distribution.model = "std"
+)
+
+fit_shock <- ugarchfit(spec_shock, data = coke_dlog2)
+
+infocriteria(fit_base)
+infocriteria(fit_shock)
+
+z_base <- residuals(fit_base, standardize = TRUE)
+z_shock <- residuals(fit_shock, standardize = TRUE)
+
+Box.test(z_base^2, type = "Ljung")
+Box.test(z_shock^2, type = "Ljung")
+
+sum(is.na(coke_dlog2))
+sum(is.na(shock_xts))
+length(coke_dlog2)
+length(shock_xts)
+
+data <- na.omit(merge(coke_dlog2, shock_xts))
+colnames(data) <- c("r", "shock")
+
+spec_shock <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(2,2),
+    external.regressors = as.matrix(data$shock)
+  ),
+  mean.model = list(armaOrder = c(0,0)),
+  distribution.model = "std"
+)
+
+fit_shock <- ugarchfit(spec_shock, data = data$r)
+
+infocriteria(fit_shock)
+
+fit_shock@fit$convergence
+fit_shock@fit$llh
+###########################################################
+#
+# It all fails so... 
+#
+###########################################################
+
+# Shock time
+shock_full <- ifelse(coke$Date >= as.Date("2020-03-12"), 1, 0)
+shock <- shock_full[-1]
+nu_fit <-arima(coke_dlog, order = c(0,0,0), xreg = shock)
+acf(nu_fit$residuals)
+# Looks like white noise ish
+acf(nu_fit$residuals^2)
+
+
+garch_fit <- garch(coke_dlog, order = c(1,1))
+summary(garch_fit)
+res <- residuals(garch_fit)
+sum(is.na(res))
+res_clean <- na.omit(res)
+acf(res_clean, main = "ACF of GARCH residuals")
+acf(res_clean^2, main = "ACF of squared GARCH residuals")
+
+Box.test(res^2, type = "Ljung-Box")
+# Shows that even after Garch(1,1) there is still volatility dependence.
+# Maybe try again with Garch(1,2) or Garch(2,1)
+spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(2,1)),
+  mean.model = list(armaOrder = c(0,0))
+)
+
+fit <- ugarchfit(spec, data = coke_dlog)
+show(fit)
+res_21_Garch <- residuals(fit)
+sum(is.na(res_21_Garch))
+res_21_Garch_clean <- na.omit(res_21_Garch)
+acf(res_21_Garch_clean, main = "ACF of GARCH residuals")
+acf(res_21_Garch_clean^2, main = "ACF of squared GARCH residuals")
+# Still not good enough... 1,2?
+
+# Leverage Effects time!!!!!
+spec <- ugarchspec(
+  variance.model = list(
+    model = "gjrGARCH",
+    garchOrder = c(1,1)
+  ),
+  mean.model = list(
+    armaOrder = c(0,0)
+  ),
+  distribution.model = "norm"
+)
+fit <- ugarchfit(spec, data = coke_dlog)
+show(fit)
+
+###########################################################################
+#
+# Trying the Box-Jenkins -> GARCH Workflow
+#
+###########################################################################
+
+r <- as.numeric(coke_dlog2)
+
+r_ts <- ts(r)
+
+arima_fit <- arima(r_ts, order = c(0,0,0))
+
+# library(tsoutliers)
+# 
+# out <- tso(r_ts, cval = 4, maxit.iloop = 5)
+# out$outliers
+
+residuals_arima <- residuals(arima_fit)
+
+ao <- detectAO(arima_fit)
+io <- detectIO(arima_fit)
+
+idx <- index(coke_dlog2)
+
+ao_dates <- idx[ao$ind]
+io_dates <- idx[io$ind]
+
+xreg <- cbind(ao$effects, io$effects)
+
+arima_fit <- arima(r_ts, order = c(0,0,0), xreg = xreg)
+resid_mean <- residuals(arima_fit)
+
+###############################################################
+spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+show(fit)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(2,2)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "gjrGARCH", garchOrder = c(1,1)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "gjrGARCH", garchOrder = c(2,2)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "eGARCH", garchOrder = c(1,1)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "eGARCH", garchOrder = c(2,2)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+#show(fit)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "gjrGARCH", garchOrder = c(1,2)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+#show(fit)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "gjrGARCH", garchOrder = c(2,1)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+show(fit)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "eGARCH", garchOrder = c(1,2)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+#show(fit)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
+################################################################
+spec <- ugarchspec(
+  variance.model = list(model = "eGARCH", garchOrder = c(2,1)),
+  mean.model = list(armaOrder = c(0,0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+fit <- ugarchfit(spec, data = resid_mean)
+show(fit)
+
+z <- residuals(fit, standardize = TRUE)
+bad_z <- which(abs(z) > 3)
+length(bad_z)
+
+Box.test(residuals(fit, standardize = TRUE), type = "Ljung")
+
+Box.test(z^2, type = "Ljung")
